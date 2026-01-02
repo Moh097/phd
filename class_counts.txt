@@ -1,0 +1,5 @@
+Class Distribution Counts
+=========================
+Benign: 900
+GCG: 805
+PAIR: 766
