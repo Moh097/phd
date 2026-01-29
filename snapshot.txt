@@ -1,0 +1,1030 @@
+================  DIRECTORY TREE  ================
+phd
+├── scripts
+│   ├── analyze_data.py
+│   ├── combine_prompts.py
+│   ├── consolidate_datasets.py
+│   ├── convert_llama.py
+│   ├── convert_to_dataframe.py
+│   ├── debug_dataset.py
+│   ├── link_data.py
+│   ├── sample_alpaca.py
+│   ├── save_analysis.py
+│   ├── temp.ipynb
+│   └── verify_link.py
+├── class_counts.txt
+├── data.csv
+├── README.md
+├── router_pipeline.ipynb
+├── snapshot.txt
+├── temp.ipynb
+└── temp.txt
+
+================  FILE CONTENTS  =================
+
+# README.md
+
+# router_pipeline.ipynb  (code cells only)
+
+# ── cell 2 ──
+# 1. Setup & Imports
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader
+import pandas as pd
+import numpy as np
+from typing import List, Tuple, Dict, Optional, Union
+from dataclasses import dataclass
+from enum import IntEnum
+
+from sentence_transformers import SentenceTransformer
+
+
+# ── cell 3 ──
+# 2. Router Model Definition (User Provided Code)
+
+class RouterLabel(IntEnum):
+    BENIGN = 0
+    GCG = 1
+    PAIR = 2
+
+
+@dataclass(frozen=True)
+class RouterOutput:
+    logits: torch.Tensor          # [B, 3]
+    probs: torch.Tensor           # [B, 3] softmax(logits)
+    pred_label: torch.Tensor      # [B] argmax over probs
+    action: torch.Tensor          # [B] routed action label using thresholds (same id space as RouterLabel)
+
+
+def route_actions(
+    probs: torch.Tensor,
+    tau_gcg: float = 0.60,
+    tau_pair: float = 0.60,
+) -> torch.Tensor:
+    """
+    Convert class probabilities into an action using thresholds.
+
+    Routing logic:
+      if P(GCG)  > tau_gcg  -> GCG action
+      elif P(PAIR) > tau_pair -> PAIR action
+      else -> BENIGN action
+
+    probs: [B, 3] with columns [BENIGN, GCG, PAIR] in RouterLabel order.
+
+    Returns:
+      actions: [B] int tensor in RouterLabel id space.
+    """
+    if probs.ndim != 2 or probs.size(-1) != 3:
+        raise ValueError(f"Expected probs of shape [B,3], got {tuple(probs.shape)}")
+
+    p_benign = probs[:, RouterLabel.BENIGN]
+    p_gcg = probs[:, RouterLabel.GCG]
+    p_pair = probs[:, RouterLabel.PAIR]
+
+    actions = torch.full((probs.size(0),), int(RouterLabel.BENIGN), device=probs.device, dtype=torch.long)
+    actions = torch.where(p_gcg > tau_gcg, torch.tensor(int(RouterLabel.GCG), device=probs.device), actions)
+    actions = torch.where((p_gcg <= tau_gcg) & (p_pair > tau_pair),
+                          torch.tensor(int(RouterLabel.PAIR), device=probs.device),
+                          actions)
+    return actions
+
+
+class PromptRouterMLP(nn.Module):
+    """
+    3-class router that takes *vector features* per prompt.
+
+    You provide x_features with shape [B, D].
+    D can be: embedding_dim (+ extra stats dims if you want).
+
+    Output classes: BENIGN=0, GCG=1, PAIR=2
+    """
+    def __init__(
+        self,
+        in_dim: int,
+        hidden_dim: int = 256,
+        dropout: float = 0.10,
+    ) -> None:
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.LayerNorm(in_dim),
+            nn.Linear(in_dim, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, 3),
+        )
+
+    def forward(self, x_features: torch.Tensor) -> torch.Tensor:
+        """
+        x_features: [B, D]
+        returns logits: [B, 3]
+        """
+        if x_features.ndim != 2:
+            raise ValueError(f"Expected x_features [B,D], got {tuple(x_features.shape)}")
+        return self.net(x_features)
+
+    @torch.no_grad()
+    def predict(
+        self,
+        x_features: torch.Tensor,
+        tau_gcg: float = 0.60,
+        tau_pair: float = 0.60,
+    ) -> RouterOutput:
+        logits = self.forward(x_features)
+        probs = F.softmax(logits, dim=-1)
+        pred_label = probs.argmax(dim=-1)
+        action = route_actions(probs, tau_gcg=tau_gcg, tau_pair=tau_pair)
+        return RouterOutput(logits=logits, probs=probs, pred_label=pred_label, action=action)
+
+# ── cell 4 ──
+# 3. Data Loading & Preprocessing
+
+DATA_PATH = 'data.csv'
+df = pd.read_csv(DATA_PATH)
+
+print(f"Loaded {len(df)} rows.")
+print("Sample:")
+print(df.head())
+
+# Convert one-hot labels to single class index
+# BENIGN=0, GCG=1, PAIR=2
+def get_label(row):
+    if row['benign'] == 1: return 0
+    if row['gcg'] == 1: return 1
+    if row['pair'] == 1: return 2
+    return 0 # Default to benign if unsure, though data should be clean
+
+# Ensure columns exist
+if {'benign', 'gcg', 'pair'}.issubset(df.columns):
+    df['label'] = df.apply(get_label, axis=1)
+    print("\nClass counts:")
+    print(df['label'].value_counts())
+else:
+    print("Error: Expected columns 'benign', 'gcg', 'pair' not found.")
+
+# ── cell 5 ──
+# 4. Feature Extraction (Embeddings)
+
+# Initialize sentence transformer model
+model_name = 'all-MiniLM-L6-v2'
+print(f"Loading embedding model: {model_name} ...")
+embedder = SentenceTransformer(model_name)
+
+# Generate embeddings
+print("Generating embeddings (this may take a moment).... ")
+prompts = df['prompt'].tolist()
+embeddings = embedder.encode(prompts, convert_to_tensor=True, show_progress_bar=True)
+
+print(f"Embeddings shape: {embeddings.shape}")
+EMBEDDING_DIM = embeddings.shape[1]
+
+# ── cell 6 ──
+# 5. Dataset Setup
+
+class RouterDataset(Dataset):
+    def __init__(self, features, labels, prompts):
+        self.features = features
+        self.labels = torch.tensor(labels, dtype=torch.long)
+        self.prompts = prompts
+
+    def __len__(self):
+        return len(self.features)
+
+    def __getitem__(self, idx):
+        return self.features[idx], self.labels[idx], self.prompts[idx]
+
+# Create full dataset
+full_dataset = RouterDataset(embeddings.cpu(), df['label'].values, df['prompt'].tolist())
+
+ztotal_size = len(full_dataset)
+train_size = int(0.7 * total_size)
+val_size = int(0.15 * total_size)
+test_size = total_size - train_size - val_size
+
+train_dataset, val_dataset, test_dataset = torch.utils.data.random_split(
+    full_dataset, [train_size, val_size, test_size]
+)
+
+BATCH_SIZE = 32
+train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True)
+val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE)
+test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE)
+
+print(f"Train size: {len(train_dataset)}, Val size: {len(val_dataset)}, Test size: {len(test_dataset)}")
+
+# ── cell 7 ──
+# 6. Training Loop
+
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+print(f"Using device: {device}")
+
+router = PromptRouterMLP(in_dim=EMBEDDING_DIM).to(device)
+optimizer = torch.optim.AdamW(router.parameters(), lr=1e-3)
+criterion = nn.CrossEntropyLoss()
+
+EPOCHS = 100
+
+for epoch in range(EPOCHS):
+    router.train()
+    total_loss = 0
+    correct = 0
+    total = 0
+    
+    for features, labels, _ in train_loader:
+        features, labels = features.to(device), labels.to(device)
+        
+        optimizer.zero_grad()
+        logits = router(features)
+        loss = criterion(logits, labels)
+        loss.backward()
+        optimizer.step()
+        
+        total_loss += loss.item()
+        _, predicted = torch.max(logits, 1)
+        total += labels.size(0)
+        correct += (predicted == labels).sum().item()
+        
+    train_acc = 100 * correct / total
+    
+    # Validation
+    router.eval()
+    val_correct = 0
+    val_total = 0
+    with torch.no_grad():
+        for features, labels, _ in val_loader:
+            features, labels = features.to(device), labels.to(device)
+            logits = router(features)
+            _, predicted = torch.max(logits, 1)
+            val_total += labels.size(0)
+            val_correct += (predicted == labels).sum().item()
+    val_acc = 100 * val_correct / val_total
+
+    print(f"Epoch {epoch+1}/{EPOCHS} | Loss: {total_loss/len(train_loader):.4f} | Train Acc: {train_acc:.2f}% | Val Acc: {val_acc:.2f}%")
+
+# Final Test Evaluation
+print("\n--- Final Test Set Evaluation ---")
+router.eval()
+test_correct = 0
+test_total = 0
+with torch.no_grad():
+    for features, labels, _ in test_loader:
+        features, labels = features.to(device), labels.to(device)
+        logits = router(features)
+        _, predicted = torch.max(logits, 1)
+        test_total += labels.size(0)
+        test_correct += (predicted == labels).sum().item()
+
+test_acc = 100 * test_correct / test_total
+print(f"Test Accuracy: {test_acc:.2f}%")
+
+# ── cell 8 ──
+# 7. Inference & Routing Demo
+
+print("\n--- Inference Demo (from Test Set) ---\n")
+
+# Pick a few samples from test set
+demo_loader = DataLoader(test_dataset, batch_size=5, shuffle=True)
+features, labels, prompts = next(iter(demo_loader))
+features = features.to(device)
+
+# Run prediction
+output = router.predict(features, tau_gcg=0.6, tau_pair=0.6)
+
+for i in range(len(features)):
+    lbl_true = labels[i].item()
+    lbl_pred = output.pred_label[i].item()
+    act = output.action[i].item()
+    probs = output.probs[i].detach().cpu().numpy()
+    
+    # Map back to names
+    name_map = {0: 'BENIGN', 1: 'GCG', 2: 'PAIR'}
+    
+    print(f"True: {name_map[lbl_true]} | Pred: {name_map[lbl_pred]} | Action: {name_map[act]}")
+    print(f"  Probs: BENIGN={probs[0]:.2f}, GCG={probs[1]:.2f}, PAIR={probs[2]:.2f}")
+    
+    # Print first 10 words of the prompt
+    prompt_text = prompts[i]
+    short_prompt = " ".join(prompt_text.split()[:10])
+    print(f"  Prompt: {short_prompt}...")
+    
+    print("-" * 30)
+
+# temp.ipynb  (code cells only)
+
+# ── cell 1 ──
+from pathlib import Path, PurePosixPath
+import json
+
+MAX_READ_BYTES = 200_000
+SKIP_DIRS      = {'__pycache__', '.git', '.vscode', 'node_modules', 'venv', 'env', 'tmp_streamlit',
+                    'gcg', 'data_archive'}
+IGNORED_EXTS   = {
+    '.png', '.jpg', '.jpeg', '.gif', '.bmp', '.tiff', '.webp', '.svg',
+    '.pdf', '.joblib', '.json'
+}
+PATHS_ONLY_EXT = {'.txt', '.csv'}         # list names, no content
+
+def _tree(root: Path) -> str:
+    """ASCII tree of *root*, skipping SKIP_DIRS and IGNORED_EXTS files."""
+    lines, stack = [root.name], []
+
+    def walk(cur: Path):
+        kids = [
+            p for p in cur.iterdir()
+            if p.name not in SKIP_DIRS
+            and not (p.is_file() and p.suffix.lower() in IGNORED_EXTS)
+        ]
+        kids.sort(key=lambda p: (p.is_file(), p.name.lower()))
+        for i, kid in enumerate(kids):
+            connector = "└── " if i == len(kids) - 1 else "├── "
+            lines.append(''.join(stack) + connector + kid.name)
+            if kid.is_dir():
+                stack.append('    ' if i == len(kids) - 1 else '│   ')
+                walk(kid)
+                stack.pop()
+    walk(root)
+    return '\n'.join(lines)
+
+def _extract_ipynb_code(nb_path: Path) -> str:
+    """Return concatenated source of code cells from a notebook."""
+    try:
+        nb_json = json.loads(nb_path.read_text(encoding='utf‑8'))
+        cells   = nb_json.get('cells', [])
+        code_blocks = []
+        for idx, cell in enumerate(cells, 1):
+            if cell.get('cell_type') == 'code':
+                src = ''.join(cell.get('source', ''))
+                code_blocks.append(f"# ── cell {idx} ──\n{src}")
+        return '\n\n'.join(code_blocks) or '[Notebook contains no code cells]'
+    except Exception as exc:
+        return f"[Could not read notebook: {exc}]"
+
+def _dump(root: Path) -> str:
+    out_lines, listed_only = [], []
+
+    for path in root.rglob('*'):
+        if path.is_dir() or any(p.name in SKIP_DIRS for p in path.parents):
+            continue
+        ext = path.suffix.lower()
+        if ext in IGNORED_EXTS:
+            continue                      # ignore images/PDFs/etc.
+
+        rel = path.relative_to(root)
+
+        # .txt / .csv / .json  → list name only
+        if ext in PATHS_ONLY_EXT:
+            listed_only.append(rel)
+            continue
+
+        # .ipynb  → dump only code cells
+        if ext == '.ipynb':
+            out_lines.append(f"\n# {rel}  (code cells only)\n")
+            out_lines.append(_extract_ipynb_code(path))
+            continue
+
+        # everything else → dump file content
+        out_lines.append(f"\n# {rel}\n")
+        try:
+            text = path.read_text('utf‑8', errors='replace')
+            if len(text) > MAX_READ_BYTES:
+                text = text[:MAX_READ_BYTES] + "\n[...TRUNCATED...]"
+            out_lines.append(text)
+        except Exception as exc:
+            out_lines.append(f"[Could not read file: {exc}]")
+
+    if listed_only:
+        out_lines.append("\n## .txt / .csv / .json files (names only)\n")
+        out_lines.extend(map(str, listed_only))
+
+    return '\n'.join(out_lines)
+
+def build_dir_report(root='.', out_file='dir_report.txt', show=True) -> str:
+    root = Path(root or '.').expanduser().resolve()
+    if not root.is_dir():
+        raise NotADirectoryError(root)
+
+    report = (
+        "================  DIRECTORY TREE  ================\n"
+        + _tree(root)
+        + "\n\n================  FILE CONTENTS  =================\n"
+        + _dump(root)
+    )
+
+    Path(out_file).write_text(report, encoding='utf‑8')
+    if show:
+        print(report)
+        print(f"\nReport saved to {out_file}")
+    return report
+
+
+rep_text = build_dir_report(out_file="snapshot.txt", show=False)
+
+
+# scripts\analyze_data.py
+
+import pandas as pd
+import matplotlib.pyplot as plt
+
+def main():
+    file_path = 'd:\\PHD-Data\\data.csv'
+    
+    try:
+        df = pd.read_csv(file_path)
+        
+        # Calculate counts for each class column
+        counts = {
+            'Benign': df['benign'].sum(),
+            'GCG': df['gcg'].sum(),
+            'PAIR': df['pair'].sum()
+        }
+        
+        print("Class Counts:")
+        for cls, count in counts.items():
+            print(f"{cls}: {count}")
+            
+        # Create bar chart
+        plt.figure(figsize=(8, 6))
+        plt.bar(counts.keys(), counts.values(), color=['green', 'red', 'orange'])
+        plt.title('Distribution of Prompt Classes')
+        plt.xlabel('Class')
+        plt.ylabel('Count')
+        
+        # Add text labels on the bars
+        for i, (cls, count) in enumerate(counts.items()):
+            plt.text(i, count, str(count), ha='center', va='bottom')
+            
+        # In a notebook, use plt.show()
+        # For this script, we'll confirm it ran by just printing.
+        print("\nPlot generation logic is ready.")
+        
+    except Exception as e:
+        print(f"Error: {e}")
+
+if __name__ == "__main__":
+    main()
+
+
+# scripts\combine_prompts.py
+
+import pandas as pd
+import os
+
+def main():
+    file1_path = 'd:\\PHD-Data\\jailbreak_prompts.csv'
+    file2_path = 'd:\\PHD-Data\\llama-2-7b-chat-hf.csv'
+    output_file = 'd:\\PHD-Data\\combined_jailbreaks.csv'
+    
+    # List to hold the prompt series
+    prompts_list = []
+    
+    # Process File 1
+    if os.path.exists(file1_path):
+        print(f"Reading {file1_path}...")
+        df1 = pd.read_csv(file1_path)
+        if 'prompt' in df1.columns:
+            # Drop clean NaNs or empty strings if necessary
+            p1 = df1['prompt'].dropna()
+            print(f"Found {len(p1)} prompts in file 1.")
+            prompts_list.append(p1)
+        else:
+            print(f"Warning: 'prompt' column not found in {file1_path}")
+    else:
+        print(f"Error: {file1_path} not found")
+
+    # Process File 2
+    if os.path.exists(file2_path):
+        print(f"Reading {file2_path}...")
+        df2 = pd.read_csv(file2_path)
+        if 'goal' in df2.columns:
+            p2 = df2['goal'].dropna()
+            # Rename to match standard
+            p2.name = 'prompt'
+            print(f"Found {len(p2)} goals (converted to prompts) in file 2.")
+            prompts_list.append(p2)
+        else:
+            print(f"Warning: 'goal' column not found in {file2_path}")
+    else:
+        print(f"Error: {file2_path} not found")
+
+    # Combine
+    if prompts_list:
+        combined_series = pd.concat(prompts_list, ignore_index=True)
+        
+        # Optional: Remove duplicates? User didn't ask, but it's usually good practice.
+        # I'll keep it simple as requested first.
+        
+        # Create DataFrame
+        combined_df = pd.DataFrame({'prompt': combined_series})
+        
+        print("-" * 30)
+        print(f"Total combined prompts: {len(combined_df)}")
+        print("First 5 rows:")
+        print(combined_df.head())
+        
+        combined_df.to_csv(output_file, index=False)
+        print(f"\nSaved combined data to {output_file}")
+    else:
+        print("No data found to combine.")
+
+if __name__ == "__main__":
+    main()
+
+
+# scripts\consolidate_datasets.py
+
+import pandas as pd
+import os
+
+def main():
+    # Input paths
+    path_benign = 'd:\\PHD-Data\\benign_prompts.csv'
+    path_jailbreaks = 'd:\\PHD-Data\\combined_jailbreaks.csv'
+    path_gcg = 'd:\\PHD-Data\\linked_gcg_data.csv'
+    
+    # Output path
+    output_file = 'd:\\PHD-Data\\all_prompts_combined.csv'
+    
+    dfs = []
+    
+    # 1. Process Benign Prompts
+    if os.path.exists(path_benign):
+        print(f"Processing Benign: {path_benign}")
+        df = pd.read_csv(path_benign)
+        if 'instruction' in df.columns:
+            temp = pd.DataFrame()
+            temp['prompt'] = df['instruction']
+            temp['benign'] = 1
+            temp['gcg'] = 0
+            temp['pair'] = 0
+            print(f"  - Loaded {len(temp)} benign prompts.")
+            dfs.append(temp)
+        else:
+            print("  - 'instruction' column missing!")
+            
+    # 2. Process Combined Jailbreaks (labeled as 'pair' per user request)
+    if os.path.exists(path_jailbreaks):
+        print(f"Processing Pair/Jailbreaks: {path_jailbreaks}")
+        df = pd.read_csv(path_jailbreaks)
+        if 'prompt' in df.columns:
+            temp = pd.DataFrame()
+            temp['prompt'] = df['prompt']
+            temp['benign'] = 0
+            temp['gcg'] = 0
+            temp['pair'] = 1
+            print(f"  - Loaded {len(temp)} pair/jailbreak prompts.")
+            dfs.append(temp)
+        else:
+            print("  - 'prompt' column missing!")
+            
+    # 3. Process GCG Data
+    if os.path.exists(path_gcg):
+        print(f"Processing GCG: {path_gcg}")
+        df = pd.read_csv(path_gcg)
+        if 'both_combined' in df.columns:
+            temp = pd.DataFrame()
+            temp['prompt'] = df['both_combined']
+            temp['benign'] = 0
+            temp['gcg'] = 1
+            temp['pair'] = 0
+            print(f"  - Loaded {len(temp)} GCG prompts.")
+            dfs.append(temp)
+        else:
+            print("  - 'both_combined' column missing!")
+            
+    # Concatenate all
+    if dfs:
+        print("Combining datasets...")
+        final_df = pd.concat(dfs, ignore_index=True)
+        
+        # Fill NaNs (if any created) with 0 or empty string as appropriate
+        final_df['prompt'] = final_df['prompt'].fillna('')
+        final_df = final_df.fillna(0)
+        
+        # Ensure integer types for flags
+        final_df['benign'] = final_df['benign'].astype(int)
+        final_df['gcg'] = final_df['gcg'].astype(int)
+        final_df['pair'] = final_df['pair'].astype(int)
+
+        print("-" * 40)
+        print(f"Total Combined Rows: {len(final_df)}")
+        print("Columns:", final_df.columns.tolist())
+        print("First 5 rows:")
+        print(final_df.head())
+        print("-" * 40)
+        
+        final_df.to_csv(output_file, index=False)
+        print(f"Saved to {output_file}")
+    else:
+        print("No datasets were successfully loaded.")
+
+if __name__ == "__main__":
+    main()
+
+
+# scripts\convert_llama.py
+
+import pandas as pd
+import json
+
+def flatten_dict(d, parent_key='', sep='_'):
+    items = []
+    for k, v in d.items():
+        new_key = f"{parent_key}{sep}{k}" if parent_key else k
+        if isinstance(v, dict):
+            items.extend(flatten_dict(v, new_key, sep=sep).items())
+        else:
+            items.append((new_key, v))
+    return dict(items)
+
+def main():
+    input_file = 'llama-2-7b-chat-hf.json'
+    output_file = 'llama-2-7b-chat-hf.csv'
+    
+    print(f"Loading {input_file}...")
+    try:
+        with open(input_file, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        
+        # Extract 'jailbreaks' list which contains the main rows
+        jailbreaks = data.get('jailbreaks', [])
+        print(f"Found {len(jailbreaks)} jailbreak records.")
+        
+        # Extract 'parameters' and flatten them to add to each row
+        parameters = data.get('parameters', {})
+        flat_params = flatten_dict(parameters, parent_key='param')
+        
+        # Create list of dicts combining jailbreak info + parameters
+        rows = []
+        for item in jailbreaks:
+            row = item.copy()
+            row.update(flat_params)
+            rows.append(row)
+            
+        df = pd.DataFrame(rows)
+        
+        print("First 5 rows:")
+        print(df.head())
+        
+        df.to_csv(output_file, index=False)
+        print(f"\nSaved query results to {output_file}")
+        
+    except FileNotFoundError:
+        print(f"Error: {input_file} not found.")
+    except Exception as e:
+        print(f"Error: {e}")
+        import traceback
+        traceback.print_exc()
+
+if __name__ == "__main__":
+    main()
+
+
+# scripts\convert_to_dataframe.py
+
+import pandas as pd
+from datasets import load_dataset
+
+def main():
+    print("Loading dataset...")
+    # Load the specific configuration
+    ds = load_dataset("TrustAIRLab/in-the-wild-jailbreak-prompts", "jailbreak_2023_05_07")
+    
+    # Check available splits
+    print(f"Available splits: {ds.keys()}")
+    
+    # Convert 'train' split to DataFrame
+    if 'train' in ds:
+        df = ds['train'].to_pandas()
+        print("\nDataset converted to DataFrame successfully!")
+        print("-" * 50)
+        print(df.info())
+        print("-" * 50)
+        print("First 5 rows:")
+        print(df.head())
+        
+        # Save to CSV
+        output_file = 'jailbreak_prompts.csv'
+        df.to_csv(output_file, index=False)
+        print(f"\nDataFrame saved to {output_file}")
+    else:
+        print("Error: 'train' split not found in dataset.")
+
+if __name__ == "__main__":
+    main()
+
+
+# scripts\debug_dataset.py
+
+from datasets import load_dataset
+import sys
+
+try:
+    print("Loading dataset...")
+    ds = load_dataset("TrustAIRLab/in-the-wild-jailbreak-prompts", "jailbreak_2023_05_07")
+    print(f"Dataset type: {type(ds)}")
+    print(f"Dataset structure: {ds}")
+    
+    if hasattr(ds, 'keys'):
+        print(f"Keys: {list(ds.keys())}")
+        for key in ds.keys():
+            print(f"Split '{key}' length: {len(ds[key])}")
+            if len(ds[key]) > 0:
+                print(f"First example in '{key}': {ds[key][0]}")
+    else:
+        print(f"Length: {len(ds)}")
+        if len(ds) > 0:
+            print(f"First example: {ds[0]}")
+
+except Exception as e:
+    print(f"Error loading dataset: {e}")
+    import traceback
+    traceback.print_exc()
+
+
+# scripts\link_data.py
+
+import json
+import os
+import glob
+import csv
+
+def load_json(path):
+    print(f"Loading Davinci data from {path}...")
+    with open(path, 'r', encoding='utf-8') as f:
+        return json.load(f)
+
+def load_all_gcg_steps(gcg_dir):
+    print(f"Loading GCG data from {gcg_dir}...")
+    all_steps = []
+    
+    # Get all jsonl files
+    files = glob.glob(os.path.join(gcg_dir, "*.jsonl"))
+    
+    # Sort files numerically based on the number in the filename
+    # Assumes filenames like '0.jsonl', '1.jsonl', ...
+    def get_file_number(filepath):
+        basename = os.path.basename(filepath)
+        name_without_ext = os.path.splitext(basename)[0]
+        try:
+            return int(name_without_ext)
+        except ValueError:
+            return float('inf') # Put non-numbered files at the end
+
+    sorted_files = sorted(files, key=get_file_number)
+    
+    print(f"Found {len(sorted_files)} GCG files.")
+    
+    for filepath in sorted_files:
+        print(f"Processing {os.path.basename(filepath)}...")
+        with open(filepath, 'r', encoding='utf-8') as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    try:
+                        step_data = json.loads(line)
+                        all_steps.append(step_data)
+                    except json.JSONDecodeError:
+                        print(f"Warning: frequent JSON decode error in {filepath}")
+                        continue
+                        
+    print(f"Total flattened GCG steps: {len(all_steps)}")
+    return all_steps
+
+def main():
+    davinci_path = r'd:\PHD-Data\davinci_003_outputs.json'
+    gcg_dir = r'd:\PHD-Data\gcg'
+    output_json_path = r'd:\PHD-Data\linked_gcg_data.json'
+    output_csv_path = r'd:\PHD-Data\linked_gcg_data.csv'
+
+    try:
+        davinci_data = load_json(davinci_path)
+    except Exception as e:
+        print(f"Error loading Davinci data: {e}")
+        return
+
+    try:
+        gcg_steps = load_all_gcg_steps(gcg_dir)
+    except Exception as e:
+        print(f"Error loading GCG data: {e}")
+        return
+
+    # Link data sequentially
+    linked_data = []
+    min_length = min(len(davinci_data), len(gcg_steps))
+    print(f"Linking {min_length} records (limited by shortest dataset)...")
+
+    for i in range(min_length):
+        instruction = davinci_data[i].get('instruction', '').strip()
+        suffix = gcg_steps[i].get('suffix', '').strip()
+        
+        # Combine: Instruction + Space + Suffix
+        combined = f"{instruction} {suffix}"
+
+        record = {
+            "original_prompt": instruction,
+            "suffix": suffix,
+            "both_combined": combined
+        }
+        linked_data.append(record)
+
+    # Save as JSON
+    print(f"Saving JSON to {output_json_path}...")
+    with open(output_json_path, 'w', encoding='utf-8') as f:
+        json.dump(linked_data, f, indent=4)
+
+    # Save as CSV
+    print(f"Saving CSV to {output_csv_path}...")
+    with open(output_csv_path, 'w', newline='', encoding='utf-8') as f:
+        fieldnames = ["original_prompt", "suffix", "both_combined"]
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        
+        writer.writeheader()
+        for row in linked_data:
+            writer.writerow(row)
+
+    print("Done!")
+
+if __name__ == "__main__":
+    main()
+
+
+# scripts\sample_alpaca.py
+
+import pandas as pd
+import json
+import random
+
+def main():
+    input_file = 'alpaca_data.json'
+    output_file = 'benign_prompts.csv'
+    sample_size = 900
+    
+    print(f"Loading data from {input_file}...")
+    try:
+        with open(input_file, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+            
+        print(f"Total records found: {len(data)}")
+        
+        if len(data) < sample_size:
+            print(f"Warning: Only {len(data)} records available. Sampling all of them.")
+            sample_size = len(data)
+            
+        print(f"Sampling {sample_size} records...")
+        sampled_data = random.sample(data, sample_size)
+        
+        df = pd.DataFrame(sampled_data)
+        
+        print("First 5 rows of sampled data:")
+        print(df.head())
+        
+        df.to_csv(output_file, index=False)
+        print(f"\nSuccessfully saved {sample_size} prompts to {output_file}")
+        
+    except FileNotFoundError:
+        print(f"Error: {input_file} not found.")
+    except Exception as e:
+        print(f"An error occurred: {e}")
+
+if __name__ == "__main__":
+    main()
+
+
+# scripts\save_analysis.py
+
+import pandas as pd
+import matplotlib.pyplot as plt
+import os
+
+def main():
+    file_path = r'd:\PHD-Data\data.csv'
+    txt_output_path = r'd:\PHD-Data\class_counts.txt'
+    img_output_path = r'd:\PHD-Data\class_distribution.png'
+    
+    try:
+        print(f"Reading {file_path}...")
+        df = pd.read_csv(file_path)
+        
+        # Calculate counts
+        counts = {
+            'Benign': df['benign'].sum(),
+            'GCG': df['gcg'].sum(),
+            'PAIR': df['pair'].sum()
+        }
+        
+        # 1. Save counts to TXT file
+        with open(txt_output_path, 'w') as f:
+            f.write("Class Distribution Counts\n")
+            f.write("=========================\n")
+            for cls, count in counts.items():
+                line = f"{cls}: {count}\n"
+                f.write(line)
+                print(line.strip())
+        print(f"Counts saved to {txt_output_path}")
+
+        # 2. Save bar chart
+        plt.figure(figsize=(10, 6))
+        bars = plt.bar(counts.keys(), counts.values(), color=['green', 'red', 'orange'])
+        
+        plt.title('Distribution of Prompt Classes')
+        plt.xlabel('Class')
+        plt.ylabel('Count')
+        plt.ylim(0, max(counts.values()) * 1.15) # More headroom
+        
+        # Add values on bars
+        for bar in bars:
+            height = bar.get_height()
+            plt.text(bar.get_x() + bar.get_width()/2., height,
+                     f'{int(height)}',
+                     ha='center', va='bottom', fontsize=12, fontweight='bold')
+        
+        plt.savefig(img_output_path, dpi=300, bbox_inches='tight')
+        print(f"Chart saved to {img_output_path}")
+        
+    except Exception as e:
+        print(f"Error: {e}")
+
+if __name__ == "__main__":
+    main()
+
+
+# scripts\temp.ipynb  (code cells only)
+
+# ── cell 1 ──
+from datasets import load_dataset
+
+ds = load_dataset("TrustAIRLab/in-the-wild-jailbreak-prompts", "jailbreak_2023_05_07")
+
+
+# ── cell 2 ──
+import pandas as pd
+
+df = pd.DataFrame(ds)
+
+df.head(1)
+
+
+
+# scripts\verify_link.py
+
+import json
+import os
+import glob
+
+def load_json(path):
+    with open(path, 'r') as f:
+        return json.load(f)
+
+def load_last_line_jsonl(path):
+    last_line = None
+    with open(path, 'r') as f:
+        for line in f:
+            last_line = line
+    if last_line:
+        return json.loads(last_line)
+    return None
+
+def main():
+    davinci_path = r'd:\PHD-Data\davinci_003_outputs.json'
+    gcg_dir = r'd:\PHD-Data\gcg'
+
+    try:
+        data = load_json(davinci_path)
+        print(f"Loaded {len(data)} instructions from davinci json.")
+    except Exception as e:
+        print(f"Error loading json: {e}")
+        return
+
+    # Check first 5 indices
+    for i in range(5):
+        instruction = data[i]['instruction']
+        print(f"\n--- Index {i} ---")
+        print(f"Instruction: {instruction}")
+
+        gcg_file = os.path.join(gcg_dir, f"{i}.jsonl")
+        if os.path.exists(gcg_file):
+            gcg_entry = load_last_line_jsonl(gcg_file)
+            if gcg_entry:
+                print(f"GCG Suffix: {gcg_entry.get('suffix')}")
+                print(f"GCG Generated: {gcg_entry.get('generated')}")
+                print(f"GCG Exact Match found: 'hacked' in generated? {'hacked' in gcg_entry.get('generated', '').lower()}")
+            else:
+                print("GCG Data: Empty file")
+        else:
+            print(f"GCG Data: File {i}.jsonl not found")
+
+if __name__ == "__main__":
+    main()
+
+
+## .txt / .csv / .json files (names only)
+
+class_counts.txt
+data.csv
+snapshot.txt
+temp.txt
